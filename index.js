@@ -2,11 +2,11 @@
 import { extension_settings, loadExtensionSettings, getContext } from "../../../extensions.js";
 import Logger from "./Logger.js";
 // 尝试导入全局列表，路径可能需要调整！如果导入失败，迁移逻辑需要改用 API 调用
-import { saveSettings, saveSettingsDebounced, eventSource, event_types, getRequestHeaders, characters, scrollChatToBottom } from "../../../../script.js";
+import { saveSettings, saveSettingsDebounced, eventSource, event_types, getRequestHeaders, characters, scrollChatToBottom, main_api } from "../../../../script.js";
 
 import { groups } from "../../../group-chats.js";
 import { power_user } from "../../../power-user.js";
-import { getTokenCountAsync } from "../../../tokenizers.js";
+import { getTokenCountAsync, getTokenizerModel } from "../../../tokenizers.js";
 import { promptManager } from "../../../openai.js";
 import { loadWorldInfo } from "../../../world-info.js";
 // 第三十一轮：`callGenericPopup` / `POPUP_TYPE` 已不再使用（「模拟发送」弹窗改为插件自绘，
@@ -30,7 +30,9 @@ const defaultSettings = {
     globalHideSettings: {
         hideLastN: null,
         lastProcessedLength: 0,
-        userConfigured: false
+        userConfigured: false,
+        // 开场白（messageID 0 / 第 0 楼）不隐藏：跟随全局/角色模式分别保存
+        keepFirstMessage: false
     },
     // --- Limiter 设置 ---
     limiter_isEnabled: false,
@@ -1566,6 +1568,18 @@ function createPopup() {
                             <strong id="hide-status-text">当前保留楼层数:</strong>
                             <span id="hide-current-value">无</span>
                         </div>
+                        <!-- 开场白不隐藏：第 0 楼始终显示并参与发送（跟随全局/角色模式保存） -->
+                        <div class="hide-helper-budget-switch" id="hh-keep-first-switch">
+                            <div class="label-group">
+                                <span id="hh-keep-first-label">开场白不隐藏</span>
+                                <span id="hh-keep-first-description">开启后第 0 楼始终不隐藏，始终会发送给 AI</span>
+                            </div>
+                            <label class="hide-helper-switch" title="开启后第 0 楼（开场白）不会被自动隐藏">
+                                <input type="checkbox" id="hh-keep-first-toggle">
+                                <span class="hide-helper-slider"></span>
+                            </label>
+                        </div>
+
                         <div class="hide-helper-mode-switch">
                             <div class="label-group">
                                 <span id="hide-mode-label">全局模式</span>
@@ -1636,6 +1650,7 @@ function createPopup() {
 
                                 <p><strong>5. 注意事项与兼容性</strong></p>
                                 <ul>
+                                    <li><strong>开场白不隐藏</strong>：开启「开场白不隐藏」后，第 0 楼始终显示并参与发送；此时实际发送条数为 N+1（开场白 + 最近 N 条）。该开关跟随全局/角色模式分别保存。</li>
                                     <li><strong>正则冲突</strong>：该功能与"隐藏楼层正则"冲突，请确保仅开启其中一个。</li>
                                     <li><strong>插件冲突</strong>：若其他插件/脚本也具备自动隐藏功能，请仅启用其中一个，避免运行逻辑打架。</li>
                                     <li><strong>核心原理</strong>：在没有其他脚本干预的情况下，本插件能确保仅发送最近 N 条消息。除了执行隐藏操作外，插件还会从底层<strong>直接截断发送的上下文</strong>，从根本上保证发送的消息层数符合设定。</li>
@@ -1896,7 +1911,7 @@ function getCurrentHideSettings() {
     }
     let settings = extension_settings[extensionName]?.settings_by_entity?.[entityId];
     if (!settings) {
-        settings = { hideLastN: 6, lastProcessedLength: 0, userConfigured: true };
+        settings = { hideLastN: 6, lastProcessedLength: 0, userConfigured: true, keepFirstMessage: false };
     }
     Logger.debug(`读取实体 "${entityId}" 的设置:`, settings);
     return settings;
@@ -1929,7 +1944,9 @@ function saveCurrentHideSettings(hideLastN) {
     const settingsToSave = {
         hideLastN: (hideLastN !== null && hideLastN > 0) ? hideLastN : null,
         lastProcessedLength: chatLength,
-        userConfigured: true
+        userConfigured: true,
+        // 作用域内的「开场白不隐藏」：改 N 或取消隐藏时不能丢
+        keepFirstMessage: getCurrentHideSettings()?.keepFirstMessage === true
     };
 
     extension_settings[extensionName] = extension_settings[extensionName] || {};
@@ -1960,6 +1977,59 @@ function saveCurrentHideSettings(hideLastN) {
     return true;
 }
 
+// 保存「开场白不隐藏」到当前作用域（全局 / 角色）
+function saveKeepFirstMessageSetting(keepFirstMessage) {
+    const settings = extension_settings[extensionName];
+    if (!settings) return false;
+
+    let target;
+    if (settings.useGlobalSettings) {
+        settings.globalHideSettings = settings.globalHideSettings || { ...defaultSettings.globalHideSettings };
+        target = settings.globalHideSettings;
+    } else {
+        const entityId = getCurrentEntityId();
+        if (!entityId) {
+            Logger.error('【保存开场白设置】❌ 无法保存设置：无法确定实体 ID');
+            toastr.error('无法保存设置：无法确定当前角色或群组。');
+            return false;
+        }
+        settings.settings_by_entity = settings.settings_by_entity || {};
+        target = settings.settings_by_entity[entityId];
+        if (!target) {
+            target = {
+                hideLastN: 6,
+                lastProcessedLength: 0,
+                userConfigured: true,
+                keepFirstMessage: false
+            };
+            settings.settings_by_entity[entityId] = target;
+        }
+    }
+
+    target.keepFirstMessage = keepFirstMessage === true;
+    Logger.debug(`【保存开场白设置】作用域=${settings.useGlobalSettings ? '全局' : '角色'}，值=${target.keepFirstMessage}`);
+    return true;
+}
+
+// 「开场白不隐藏」是结果承诺：勾选后 0 楼必须可见，不依赖 N 是否配置。
+// 不能只靠 runFullHideCheck 的 0 楼豁免 —— N 为空时它会提前返回，开关就失去执行力。
+function enforceKeepFirstMessageVisible() {
+    const settings = extension_settings[extensionName];
+    if (!settings?.enabled || !(settings.autoHideEnabled ?? true)) return;
+    const hideSettings = getCurrentHideSettings();
+    if (hideSettings?.keepFirstMessage !== true) return;
+    const chat = getContextOptimized()?.chat;
+    if (!Array.isArray(chat) || !chat[0] || chat[0].is_system !== true) return;
+    if (chat[0].hide_helper_hidden !== true) {
+        Logger.debug('🛡️【开场白不隐藏】第 0 楼非本插件隐藏，保持隐藏');
+        return;
+    }
+    chat[0].is_system = false;
+    delete chat[0].hide_helper_hidden;
+    $('.mes[mesid="0"]').attr('is_system', 'false');
+    Logger.debug('🛡️【开场白不隐藏】第 0 楼已恢复可见（不依赖 N）');
+}
+
 // 更新当前设置显示
 function updateCurrentHideSettingsDisplay() {
     Logger.debug('更新隐藏设置显示');
@@ -1973,6 +2043,8 @@ function updateCurrentHideSettingsDisplay() {
     // 更新功能总开关状态
     const autoHideEnabled = settings.autoHideEnabled ?? true;
     $('#hide-auto-process-toggle').prop('checked', autoHideEnabled);
+    // 开场白（messageID 0）不隐藏：读取当前作用域（全局/角色）的设置
+    $('#hh-keep-first-toggle').prop('checked', currentHideSettings?.keepFirstMessage === true);
 
     // 根据开关状态切换输入框和提示文本的显示
     if (autoHideEnabled) {
@@ -2061,6 +2133,8 @@ const saveSettingsAutoDebounced = debounce(() => {
     } else {
         // 输入为空
         saveCurrentHideSettings(null);
+        // N 清空后全量检查不会再运行：keep 已勾选时仍要保证 0 楼可见
+        enforceKeepFirstMessageVisible();
         updateCurrentHideSettingsDisplay();
     }
 }, 800);
@@ -2137,6 +2211,7 @@ async function runIncrementalHideCheck() {
     const currentChatLength = chat.length;
     const settings = getCurrentHideSettings() || { hideLastN: 0, lastProcessedLength: 0, userConfigured: false };
     const { hideLastN, lastProcessedLength = 0 } = settings;
+    const keepFirstMessage = settings.keepFirstMessage === true;
 
     Logger.debug(`【增量隐藏检查】📊 当前状态:`);
     Logger.debug(`【增量隐藏检查】   - 当前聊天长度: ${currentChatLength}`);
@@ -2183,6 +2258,10 @@ async function runIncrementalHideCheck() {
         Logger.debug(`【增量隐藏检查】🔍 扫描消息 [${startIndex}, ${endIndex})...`);
 
         for (let i = startIndex; i < endIndex; i++) {
+            if (keepFirstMessage && i === 0) {
+                Logger.debug(`【增量隐藏检查】   🛡️ 消息 #0 为开场白且已开启不隐藏，跳过`);
+                continue;
+            }
             if (chat[i]) {
                 if (chat[i].is_system !== true) {
                     toHideIncrementally.push(i);
@@ -2248,6 +2327,9 @@ async function runFullHideCheck() {
     Logger.debug('');
     Logger.debug('🔍🔍🔍【全量隐藏检查】开始 🔍🔍🔍');
 
+    // 开场白不隐藏：必须先于 shouldProcessHiding 执行（N 为空时后者会直接返回）
+    enforceKeepFirstMessageVisible();
+
     if (!shouldProcessHiding()) {
         Logger.debug('【全量隐藏检查】⛔ shouldProcessHiding 返回 false，跳过全量检查');
         Logger.debug('🔍🔍🔍【全量隐藏检查】结束（跳过）🔍🔍🔍');
@@ -2270,11 +2352,13 @@ async function runFullHideCheck() {
 
     const settings = getCurrentHideSettings() || { hideLastN: 0, lastProcessedLength: 0, userConfigured: false };
     const { hideLastN, lastProcessedLength, userConfigured } = settings;
+    const keepFirstMessage = settings.keepFirstMessage === true;
 
     Logger.debug(`【全量隐藏检查】📋 配置信息:`);
     Logger.debug(`【全量隐藏检查】   - 保留楼层数 N: ${hideLastN}`);
     Logger.debug(`【全量隐藏检查】   - 用户已配置: ${userConfigured}`);
     Logger.debug(`【全量隐藏检查】   - 上次处理长度: ${lastProcessedLength}`);
+    Logger.debug(`【全量隐藏检查】   - 开场白不隐藏: ${keepFirstMessage}`);
 
     // 计算可见起点
     const visibleStart = hideLastN <= 0
@@ -2302,7 +2386,8 @@ async function runFullHideCheck() {
         }
 
         const isCurrentlyHidden = msg.is_system === true;
-        const shouldBeHidden = i < visibleStart;
+        // 开场白豁免：开启「开场白（messageID 0）不隐藏」时，0 楼永远视为可见
+        const shouldBeHidden = i < visibleStart && !(keepFirstMessage && i === 0);
 
         if (shouldBeHidden && !isCurrentlyHidden) {
             // 应该隐藏但当前未隐藏 → 需要隐藏
@@ -2443,11 +2528,11 @@ const IMAGE_TOKEN_ESTIMATE = 85;                 // ST Message.tokensPerImage
 const VIDEO_TOKEN_ESTIMATE = 263 * 40;           // ST 视频兜底估算（约 40 秒）
 const AUDIO_TOKEN_ESTIMATE = 32 * 300;           // ST 音频兜底估算（约 5 分钟）
 
-// --- 分词结果缓存（进程内）---
-// 每次发送都会对"全部最终消息 + 各条目的命中片段"逐一调用分词器；相邻两次发送中，
-// 大部分文本（历史消息、常驻条目、重复片段）逐字相同，重复分词是统计延迟的主要来源。
-// 这里按"文本内容"缓存 token 数（以文本本身为键，等价于内容哈希，省掉另算哈希的开销）：
-// 命中直接复用，未命中才真正分词；失败的请求不缓存（可重试）。
+// --- 消息级分词结果缓存（进程内）---
+// 每次发送都会对"全部最终消息"逐一调用分词器；相邻两次发送中，大部分文本（历史消息）逐字相同，
+// 重复分词是统计延迟的主要来源。这里按"文本内容"缓存消息级 token 数（以文本本身为键，
+// 等价于内容哈希，省掉另算哈希的开销）：命中直接复用，未命中才真正分词；失败的请求不缓存（可重试）。
+// 条目正文/权重不用这份缓存——它们走 cachedPureTokenCount，扣除了每次调用的固定封装开销。
 // 上限 TOKEN_CACHE_MAX 条，超出后按插入顺序淘汰最旧条目（Map 保持插入序），防止长会话无界增长。
 const TOKEN_CACHE_MAX = 3000;
 const tokenCountCache = new Map();
@@ -2474,20 +2559,113 @@ function cachedTokenCount(text) {
     return promise;
 }
 
+// --- 条目侧「纯文本」计数 ---
+// 消息级计数会把文本包装成一条 chat message 再分词；OpenAI 兼容路径每次调用都会附加
+// 固定封装开销（不同分词器不同，Claude/Qwen 等纯分词器为 0）。条目正文只是槽位里的
+// 纯文本片段，不是独立消息；若直接复用消息级计数，N 个条目会重复计入 N 份封装费，
+// 造成「未归属」系统性负偏置，并抬高覆盖率/体量阈值。
+// 这里按当前分词器测量一次封装开销，条目侧统一扣除；消息总量仍走 cachedTokenCount。
+const PURE_TOKEN_CACHE_MAX = 3000;
+const pureTokenCountCache = new Map();
+const wrapperOverheadCache = new Map();
+
+function tokenizerModeKey() {
+    return main_api === 'openai' ? `openai::${getTokenizerModel()}` : String(main_api);
+}
+
+// 直接向分词器要“纯文本 token 数”（不带 chat message 封装）。
+async function fetchPureTokenCount(text) {
+    const model = getTokenizerModel();
+    const response = await fetch(`/api/tokenizers/openai/encode?model=${encodeURIComponent(model)}`, {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ text }),
+    });
+    if (!response.ok) throw new Error(`tokenizer encode HTTP ${response.status}`);
+    const data = await response.json();
+    const count = Number(data?.count);
+    if (Number.isFinite(count) && count > 0) return count;
+    if (Array.isArray(data?.ids)) return data.ids.length;
+    return 0;
+}
+
+// 测量“每次调用”的固定封装开销：同一条探针文本，消息级计数 − 纯文本计数。
+// 按 main_api + 分词器模型缓存；模型切换后自动重新测量。测量失败按 0 处理，退回旧行为。
+async function measureWrapperOverhead() {
+    if (main_api !== 'openai') return 0;
+    const key = tokenizerModeKey();
+    const cached = wrapperOverheadCache.get(key);
+    if (cached !== undefined) return cached;
+    const promise = (async () => {
+        try {
+            const probe = 'CU_TOKEN_PROBE';
+            const wrapped = await getTokenCountAsync(probe);
+            const pure = await fetchPureTokenCount(probe);
+            if (!Number.isFinite(wrapped) || !Number.isFinite(pure) || pure <= 0) return 0;
+            const diff = Math.round(wrapped - pure);
+            // 只接受“少量固定封装”的量级；异常值按 0 处理，保持旧行为。
+            return diff > 0 && diff <= 64 ? diff : 0;
+        } catch (err) {
+            Logger.debug('【统计】测量分词封装开销失败，按 0 处理:', err);
+            return 0;
+        }
+    })();
+    wrapperOverheadCache.set(key, promise);
+    return promise;
+}
+
+// 条目正文/权重/详情原文本的 token 数：消息级计数扣掉每次调用的固定封装开销。
+// 非 OpenAI 主 API 本来就是纯文本计数，直接复用 getTokenCountAsync。
+async function cachedPureTokenCount(text) {
+    const key = String(text ?? '');
+    if (!key) return 0;
+    if (main_api !== 'openai') return getTokenCountAsync(key);
+    const cacheKey = `${tokenizerModeKey()}\u0000${key}`;
+    const cached = pureTokenCountCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const promise = Promise.resolve()
+        .then(async () => {
+            const wrapped = await getTokenCountAsync(key);
+            if (!wrapped) return 0;
+            const overhead = await measureWrapperOverhead();
+            return Math.max(1, Math.round(wrapped - overhead));
+        })
+        .catch(err => {
+            pureTokenCountCache.delete(cacheKey);
+            throw err;
+        });
+    pureTokenCountCache.set(cacheKey, promise);
+    if (pureTokenCountCache.size > PURE_TOKEN_CACHE_MAX) {
+        const overflow = pureTokenCountCache.size - PURE_TOKEN_CACHE_MAX;
+        let n = 0;
+        for (const k of pureTokenCountCache.keys()) {
+            if (n++ >= overflow) break;
+            pureTokenCountCache.delete(k);
+        }
+    }
+    return promise;
+}
+
 // 统计单条最终消息的 token 数（与"实际发送"口径一致）：
 // content 为字符串时直接计数；数组（多模态）时文本分片按分词器计数，
 // 图片/视频/音频分片按 ST 的兜底常量估算；工具调用按 JSON 字符串计数（与 ST 的
 // setToolCalls 记账方式一致）。所有文本计数走 cachedTokenCount（进程内缓存）。
+// 返回 { tokens, tokenizerCalls }：tokenizerCalls 只用于后续扣除“每次调用”的固定封装开销。
 async function countFinalMessageTokens(msg) {
     let tokens = 0;
+    let tokenizerCalls = 0;
     const content = msg?.content;
     if (typeof content === 'string') {
-        if (content) tokens += await cachedTokenCount(content);
+        if (content) {
+            tokens += await cachedTokenCount(content);
+            tokenizerCalls++;
+        }
     } else if (Array.isArray(content)) {
         for (const part of content) {
             if (!part || typeof part !== 'object') continue;
             if (part.type === 'text' && typeof part.text === 'string' && part.text) {
                 tokens += await cachedTokenCount(part.text);
+                tokenizerCalls++;
             } else if (part.type === 'image_url') {
                 tokens += IMAGE_TOKEN_ESTIMATE;
             } else if (part.type === 'video_url') {
@@ -2499,8 +2677,9 @@ async function countFinalMessageTokens(msg) {
     }
     if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
         tokens += await cachedTokenCount(JSON.stringify(msg.tool_calls));
+        tokenizerCalls++;
     }
-    return tokens;
+    return { tokens, tokenizerCalls };
 }
 
 // ---------- 世界书条目归因 ----------
@@ -3661,7 +3840,8 @@ async function computeRenderedStats(messages, options = {}) {
 
     let slotIndex = 0;
     for (const msg of messages) {
-        const tokens = await countFinalMessageTokens(msg);
+        const counted = await countFinalMessageTokens(msg);
+        const tokens = counted.tokens;
         const isChat = msg?.role === 'user' || msg?.role === 'assistant';
         stats.total += tokens;
         // 每条消息都作为归因槽位参与世界书匹配（含 user/assistant，防止深度注入被漏判）。
@@ -3671,12 +3851,21 @@ async function computeRenderedStats(messages, options = {}) {
             text: getMessageSearchText(msg).replace(/\r/g, ''),
             claimed: [],
             tokens,
+            // 该消息走了几次“消息级分词调用”（多模态按文本分片计）。来源判定要扣掉
+            // 每次调用的固定封装开销，避免条目侧与槽位侧的口径差污染覆盖率/体量阈值。
+            tokenizerCalls: counted.tokenizerCalls,
             isChat,
             role: msg?.role || 'system',
             index: slotIndex, // 消息在上下文中的先后序号（0 起），用于"上下文顺序"排序
             identifier: identifiers ? (identifiers[slotIndex] ?? null) : undefined,
         });
         slotIndex++;
+    }
+    // 来源判定用的“可比 token”：消息级 tokens 去掉重复计入的每次调用封装开销。
+    // 显示总量（总上下文/聊天/世界书/其他）仍用消息级 tokens。
+    const wrapperOverhead = await measureWrapperOverhead();
+    for (const slot of slots) {
+        slot.comparableTokens = Math.max(0, slot.tokens - wrapperOverhead * slot.tokenizerCalls);
     }
 
     // ===================== 归因：按「来源槽位」（CHANGELOG §2.16，方案 A）=====================
@@ -3732,8 +3921,9 @@ async function computeRenderedStats(messages, options = {}) {
             const wholeInSlot = !!visibleText && slot.text.includes(visibleText);
             const actualText = wholeInSlot ? visibleText : pieces.join('\n');
             // token 口径与「实际发送的正文」严格同源：**数的是哪段字，就按哪段字计数**
-            // （用户口径：列表数字必须能在条目详情里对上）。
-            const t = await cachedTokenCount(actualText);
+            // （用户口径：列表数字必须能在条目详情里对上）。cachedPureTokenCount 已扣除
+            // 消息级分词接口的固定封装开销，因此这里得到的是条目正文本身的纯文本 tokens。
+            const t = await cachedPureTokenCount(actualText);
             if (!t) continue;
             perSlot.set(slot.index, t);
             textBySlot.set(slot.index, actualText);
@@ -3766,7 +3956,7 @@ async function computeRenderedStats(messages, options = {}) {
             // 分组键专用：**原始** depth（不折算），交给 depthGroupKeyOfEntry 按 ST 的 Number() 口径归一
             depthRaw: e.depth,
             role: e.role ?? null,
-            weight: Math.max(1, await cachedTokenCount(visibleTexts.get(key) || '')),
+            weight: Math.max(1, await cachedPureTokenCount(visibleTexts.get(key) || '')),
             // 展示用元数据：归因纯函数原样透传，供「完整上下文」的左侧子窗逐条列出该消息的世界书条目来源。
             // 口径与下方 wiDetailedStats 的 record **完全一致**（同一套 name/book/type 推导），避免两处不一致。
             name: e.comment || (e.uid !== undefined ? `[UID: ${e.uid}]` : '未命名条目'),
@@ -3853,13 +4043,13 @@ async function computeRenderedStats(messages, options = {}) {
                     // 装不下则说明它不在这一槽里，保持原样。
                     if (blocks.has(p)) { own += wiBlockTokens[p]; continue; }
                     if (blocksWithHits.has(p) || !mergedAway) continue;
-                    if (own + wiBlockTokens[p] <= slot.tokens) own += wiBlockTokens[p];
+                    if (own + wiBlockTokens[p] <= slot.comparableTokens) own += wiBlockTokens[p];
                 } else {
                     // 合并槽（本槽标识不是前置/后置，如 main）：只认"已被合并掉"的那些块——
                     // 块还在自己槽里时，本槽里出现的相同文本只可能是别处照抄，算进来会双重计数。
                     if (!mergedAway) continue;
                     if (blocks.has(p)) own += wiBlockTokens[p];
-                    else if (!blocksWithHits.has(p) && own + wiBlockTokens[p] <= slot.tokens) own += wiBlockTokens[p];
+                    else if (!blocksWithHits.has(p) && own + wiBlockTokens[p] <= slot.comparableTokens) own += wiBlockTokens[p];
                 }
             }
             if (own > 0) wiBlockTokensOfSlot = own;
@@ -3884,7 +4074,8 @@ async function computeRenderedStats(messages, options = {}) {
             isChat: slot.isChat,
             isChatFloor: slotFloorFlags[slotIdx],
             isIdentityFloor: kinds ? kinds[slotIdx] === 'floor' : null,
-            tokens: slot.tokens,
+            // 覆盖率/混合判定统一用“可比 token”（纯文本口径），显示总量仍用 slot.tokens。
+            tokens: slot.comparableTokens,
             ownClaimed: slotOwnClaimed.get(slot.index) || 0,
             matchedPositions: info.hitPositions,
             depthSlotTokens: info.depthKey === null ? null : (depthGroups.get(info.depthKey) ?? null),
@@ -3983,8 +4174,8 @@ async function computeRenderedStats(messages, options = {}) {
         wiBuckets[p.bookName].total += p.record.tokens;
     }
     // 「未归属」= 世界书总量 − 各条目自身命中之和（在下方钳制后再最终计算，见 stats.wiUnattributed）。
-    // 可能是小幅负数：逐条分词与整段分词存在边界效应（"A"+"B" 分别计数常比 "AB" 整段多 0~1），
-    // 因此条目之和偶尔略大于槽位总量。如实保留符号，界面上按正负分别说明。
+    // 条目侧已扣除分词接口的固定封装开销，因此大额负值不应再出现；仍可能有 ±1 的
+    // BPE 边界差（"A"+"B" 分别计数偶尔比 "AB" 整段多 0~1）。如实保留符号，界面上按正负分别说明。
 
     // 防御性钳制：确保概览三栏相加恒等于总计。
     if (wi > stats.total) wi = stats.total;
@@ -5882,10 +6073,10 @@ function createEntryRowBuilder({ booksCount = 1, bookFilter = 'all', absoluteMax
         const valueHtml = e.matched
             ? `${e.tokens}`
             : `<span class="tub-book-tag" title="未能在此次实际发送的上下文中定位到该条目内容（点击查看原因）">未匹配</span>`;
-        // 列表里的数字是「实际计入」：世界书槽位分摊值（含未命中部分/分隔符分摊），
-        // 与条目正文自身的 token 数不是同一个口径（条目详情窗里会分别标出）。
+        // 列表里的数字是「自身命中」：只统计该条目正文在实际发送内容中匹配到的 tokens；
+        // 分隔符与未命中部分不摊入条目（它们由对账行的「未归属」单列）。
         const valueTitle = e.matched
-            ? ' title="实际计入：本轮世界书槽位分摊到该条目的 tokens（含未命中部分与分隔符分摊，可能大于条目正文 tokens）"'
+            ? ' title="自身命中：本轮该条目正文在实际发送内容中被匹配到的 tokens（不含分隔符与未匹配部分，可能小于世界书总量）"'
             : '';
 
         const rid = ++seq;
@@ -6250,8 +6441,8 @@ function renderTokenStatsContent(model) {
                 ? `分隔符 / 未匹配：<b>${unattr}</b>`
                 : `逐条分词边界差：<b>${unattr}</b>`;
             const unattrTip = unattr >= 0
-                ? '世界书槽位里不属于任何条目正文的部分（条目间分隔符、未能匹配上的残余文本）。'
-                : '逐条分别分词之和略大于整段分词：分词接口对每次调用都会附加少量固定开销，条目越多差值越大。差值如实显示为负数。';
+                ? '世界书槽位里不属于任何条目正文的部分（条目间分隔符、消息封装开销、未能匹配上的残余文本）。'
+                : '逐条分词与整段分词存在 BPE 边界差异（通常只有 ±1）。若仍出现较大负值，说明当前分词接口的封装开销未能识别。';
             entriesContainer.insertAdjacentHTML('beforeend', `
                 <div class="tub-entries-tally" title="${unattrTip}">
                     <span class="tub-entries-tally-label">世界书合计 <b>${wiTotal}</b> = 条目合计 <b>${entrySum}</b> + 未归属 ${unattrText}</span>
@@ -6398,7 +6589,7 @@ function renderPieViewInto(container, c, d, e, total, unattr = 0) {
     // 「未归属」为负时（逐条分词比整段多），扇区不画，但在图例里如实标注负差值。
     const unattrNum = Number(unattr) || 0;
     const unattrLegend = unattrNum !== 0
-        ? `<div class="tub-legend-item" title="世界书槽位里不属于任何条目的部分（分隔符、未匹配残余）。为负表示逐条分词之和略大于整段（分词接口对每次调用附加少量固定开销）。"
+        ? `<div class="tub-legend-item" title="世界书槽位里不属于任何条目的部分（分隔符、消息封装、未匹配残余）。为负表示逐条分词与整段的 BPE 边界差（通常只有 ±1）。"
             ><span class="tub-dot tub-dot-unattributed"></span>未归属: ${unattrNum}</div>`
         : '';
 
@@ -7004,9 +7195,9 @@ async function buildEntryDetailHtml(entry, fallbackType, extra = {}) {
         : '';
 
     // 「UID / tokens」行：左 = UID，右 = **当前显示内容**的 tokens。
-    //   · 实际发送视图：tokens = cachedTokenCount(实际内容)。该值与条目列表里的数字**同源同值**
+    //   · 实际发送视图：tokens = cachedPureTokenCount(实际内容)。该值与条目列表里的数字**同源同值**
     //     （统计侧对"整段正文原样出现"的槽位就是按这段正文计数的）；
-    //   · 原世界书视图：tokens = cachedTokenCount(entry.content)，即世界书编辑器里那段模板原文。
+    //   · 原世界书视图：tokens = cachedPureTokenCount(entry.content)，即世界书编辑器里那段模板原文。
     // 两者只在条目正文被 EJS / 正则改写时才会不同 —— 此时才显示切换图标（见 hasToggle）。
     // uid 回退顺序：锚点记录/行属性 → 世界书真实键（extra.uidFallback）。旧锚点记录无 uid 时靠后者。
     const pickUid = (...cands) => {
@@ -7017,14 +7208,14 @@ async function buildEntryDetailHtml(entry, fallbackType, extra = {}) {
     };
     const uidValue = pickUid(extra.uid, extra.uidFallback, entry.uid);
     const originalContent = String(entry.content ?? '');
-    const originalTokens = await cachedTokenCount(originalContent);
+    const originalTokens = await cachedPureTokenCount(originalContent);
 
     const sentContent = (typeof extra.sentContent === 'string' && extra.sentContent.trim()) ? extra.sentContent : null;
     // 统计值优先；只有旧快照没有存 tokens 时才退回现算（保证旧数据也能看）。
     const storedSentTokens = Number.isFinite(Number(extra.sentTokens)) ? Number(extra.sentTokens) : null;
     const sentContentTokens = sentContent === null
         ? null
-        : (storedSentTokens !== null ? storedSentTokens : await cachedTokenCount(sentContent));
+        : (storedSentTokens !== null ? storedSentTokens : await cachedPureTokenCount(sentContent));
     const normText = (s) => String(s ?? '').replace(/\r\n?/g, '\n').trim();
     const hasToggle = sentContent !== null && normText(sentContent) !== normText(originalContent);
     const defaultIsSent = sentContent !== null;
@@ -9628,6 +9819,7 @@ function createStatsGuideModalHtml() {
                         <li><strong>⑤ 一键取消隐藏：</strong>立刻把本聊天所有楼层恢复为可见状态，用于误设 N 之后回滚。</li>
                     </ul>
                     <p class="hh-gs-tip">面板下方还有新增的「上下文预算提醒」，见下一步。</p>
+                    <p class="hh-gs-tip">另有「开场白不隐藏」开关：开启后第 0 楼始终参与发送，实际发送 N+1 条；跟随全局/角色模式分别保存。</p>
                 </section>
 
                 <section class="hh-guide-sec">
@@ -10814,6 +11006,25 @@ function setupEventListeners() {
         Logger.debug('');
     });
 
+    // 开场白（messageID 0）不隐藏：跟随当前作用域（全局 / 角色）保存
+    $(document).on('change', '#hh-keep-first-toggle', function() {
+        const isEnabled = $(this).is(':checked');
+        Logger.debug('');
+        Logger.debug(`🔧【设置】开场白(0楼)不隐藏: ${isEnabled ? 'ON' : 'OFF'}`);
+
+        if (saveKeepFirstMessageSetting(isEnabled)) {
+            saveSettingsDebounced();
+            // 勾选即生效：立即恢复 0 楼，不等 200ms 防抖的全量检查（且不受 N 是否有效影响）
+            if (isEnabled) enforceKeepFirstMessageVisible();
+            // 立即全量检查：开启时恢复已隐藏的 0 楼；关闭时让 0 楼重新按 N 规则处理
+            runFullHideCheckDebounced();
+        } else {
+            // 作用域无法确定（如刚切聊天）：回滚复选框显示，避免界面与保存状态不一致
+            updateCurrentHideSettingsDisplay();
+        }
+        Logger.debug('');
+    });
+
     $('#hide-mode-toggle').on('change', function() {
         const newMode = $(this).is(':checked');
         Logger.debug('');
@@ -11151,6 +11362,8 @@ jQuery(async () => {
 
         Logger.debug('初始设置: 更新当前隐藏设置显示');
         updateCurrentHideSettingsDisplay();
+        // 开场白不隐藏：即使实体未配置 N（初始全量检查会跳过），已勾选时也要保证 0 楼可见
+        enforceKeepFirstMessageVisible();
 
         // 4. 初始加载时执行全量检查 (如果插件启用且当前实体有用户配置)
         if (extension_settings[extensionName]?.enabled) {
@@ -11206,18 +11419,30 @@ globalThis.HideHelper_interceptGeneration = function (chat) {
     const hideSettings = getCurrentHideSettings();
     if (!hideSettings?.userConfigured || !hideSettings.hideLastN || hideSettings.hideLastN <= 0) return;
 
+    // 开场白豁免：0 楼未被隐藏时它也在传入的 coreChat 里，保留量要 +1，
+    // 截断时只能从索引 1 开始删 —— 否则最老的 0 楼会被 shift 掉，开关形同虚设。
+    const keepFirstMessage = hideSettings.keepFirstMessage === true;
+    const rawChat = getContext?.()?.chat;
+    const firstMessageVisible = keepFirstMessage && Array.isArray(rawChat)
+        && rawChat[0] && rawChat[0].is_system !== true;
+
     const originalLength = chat.length;
-    const targetLength = hideSettings.hideLastN;
+    const targetLength = hideSettings.hideLastN + (firstMessageVisible ? 1 : 0);
 
     if (originalLength > targetLength) {
         const removedCount = originalLength - targetLength;
         Logger.warn('');
         Logger.warn('🛡️【请求拦截】触发兜底保护机制');
-        Logger.warn(`🛡️【请求拦截】⚠️ 检测到 chat 数组长度 (${originalLength}) 超过保留值 (${targetLength})`);
-        Logger.warn(`🛡️【请求拦截】🔪 强制移除前 ${removedCount} 条消息，确保只发送最新 ${targetLength} 条`);
+        Logger.warn(`🛡️【请求拦截】⚠️ 检测到 chat 数组长度 (${originalLength}) 超过保留值 (${targetLength}${firstMessageVisible ? '，含开场白' : ''})`);
+        Logger.warn(`🛡️【请求拦截】🔪 强制移除 ${removedCount} 条消息，确保只发送最新 ${hideSettings.hideLastN} 条${firstMessageVisible ? ' + 开场白' : ''}`);
 
-        while (chat.length > targetLength) {
-            chat.shift();
+        if (firstMessageVisible && chat.length > 0) {
+            // 从索引 1 开始删，保住 0 楼
+            chat.splice(1, removedCount);
+        } else {
+            while (chat.length > targetLength) {
+                chat.shift();
+            }
         }
 
         Logger.warn(`🛡️【请求拦截】✅ 拦截完成，chat 数组已从 ${originalLength} 截断至 ${chat.length}`);

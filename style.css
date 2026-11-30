@@ -138,7 +138,6 @@
     --hh-stats-overbudget-bg: rgba(239, 68, 68, 0.14);
     /* 用户自定义背景（所有主题通用）：图片由 JS 写入 --hh-user-bg-image，html.hh-user-bg 时启用 */
     --hh-user-bg-veil: linear-gradient(180deg, rgba(255, 255, 255, 0.86) 0%, rgba(255, 255, 255, 0.80) 14%, rgba(255, 255, 255, 0.68) 34%, rgba(255, 255, 255, 0.82) 68%, rgba(255, 255, 255, 0.92) 100%);
-    --hh-user-bg-veil-paper: linear-gradient(180deg, rgba(255, 255, 255, 0.95) 0%, rgba(255, 255, 255, 0.97) 100%);
 }
 
 /* --- 暗色主题变量切换 (限定只在带有属性的插件容器内生效) --- */
@@ -187,7 +186,6 @@
     --hh-danger-color: var(--dark-danger-color);
     --hh-danger-color-hover: var(--dark-danger-color-hover);
     --hh-user-bg-veil: linear-gradient(180deg, rgba(30, 30, 30, 0.88) 0%, rgba(30, 30, 30, 0.82) 14%, rgba(30, 30, 30, 0.70) 34%, rgba(30, 30, 30, 0.84) 68%, rgba(30, 30, 30, 0.93) 100%);
-    --hh-user-bg-veil-paper: linear-gradient(180deg, rgba(30, 30, 30, 0.95) 0%, rgba(30, 30, 30, 0.97) 100%);
 }
 
 /* --- Galgame 主题变量切换（暖纸 + 珊瑚橙；纸面/描边/硬阴影等外观增强见文件末尾） --- */
@@ -235,7 +233,6 @@
     --hh-danger-color-hover: var(--galgame-danger-color-hover);
     --hh-color-blue-focus: rgba(224, 123, 108, 0.28);
     --hh-user-bg-veil: linear-gradient(180deg, rgba(255, 250, 244, 0.88) 0%, rgba(255, 250, 244, 0.78) 14%, rgba(255, 247, 238, 0.56) 34%, rgba(255, 247, 238, 0.70) 68%, rgba(250, 237, 225, 0.84) 100%);
-    --hh-user-bg-veil-paper: linear-gradient(180deg, rgba(255, 250, 244, 0.97) 0%, rgba(255, 250, 244, 0.95) 16%, rgba(255, 247, 238, 0.91) 44%, rgba(255, 247, 238, 0.94) 72%, rgba(250, 237, 225, 0.97) 100%);
 }
 
 /* --- 主题切换水波纹 (View Transitions API) --- */
@@ -314,7 +311,7 @@ html.hh-theme-switching::view-transition-new(root) {
 
 #hide-helper-popup .hide-helper-mode-switch {
     display: flex; justify-content: space-between; align-items: center;
-    background: var(--hh-background-secondary); padding: 12px 15px; border-radius: 8px;
+    background: var(--hh-background-secondary); padding: 12px 15px; border-radius: 8px; margin-top: 10px;
 }
 #hide-helper-popup .hide-helper-mode-switch .label-group { display: flex; flex-direction: column; }
 #hide-helper-popup .hide-helper-mode-switch #hide-mode-label { font-weight: 500; font-size: 14px; color: var(--hh-text-primary); }
@@ -328,6 +325,8 @@ html.hh-theme-switching::view-transition-new(root) {
 #hide-helper-popup .hide-helper-budget-switch .label-group { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 #hide-helper-popup .hide-helper-budget-switch #hh-budget-label { font-weight: 500; font-size: 14px; color: var(--hh-text-primary); }
 #hide-helper-popup .hide-helper-budget-switch #hh-budget-description { font-size: 12px; color: var(--hh-text-secondary); }
+#hide-helper-popup .hide-helper-budget-switch #hh-keep-first-label { font-weight: 500; font-size: 14px; color: var(--hh-text-primary); }
+#hide-helper-popup .hide-helper-budget-switch #hh-keep-first-description { font-size: 12px; color: var(--hh-text-secondary); }
 #hide-helper-popup .hh-budget-controls { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
 #hide-helper-popup .hh-budget-input { min-width: 82px !important; max-width: 82px !important; }
 #hide-helper-popup #hh-budget-tokens:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -2672,7 +2671,7 @@ html.hh-user-bg #hide-helper-wi-msg-popup,
 html.hh-user-bg #hide-helper-ctx-outline-popup,
 html.hh-user-bg #hide-helper-ctx-merged-popup {
     background:
-        var(--hh-user-bg-veil-paper),
+        var(--hh-user-bg-veil),
         var(--hh-user-bg-image) center 12% / cover no-repeat,
         var(--hh-background-popup);
     background-size: auto, cover, auto;
